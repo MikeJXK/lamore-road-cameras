@@ -2,7 +2,7 @@ name: Publish Russian road cameras
 
 on:
   schedule:
-    - cron: '23 1 * * *'
+    - cron: '0 23 * * *'
   workflow_dispatch:
 
 concurrency:
