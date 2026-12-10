@@ -1,0 +1,46 @@
+name: Publish Russian road cameras
+
+on:
+  schedule:
+    - cron: '23 1 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: road-cameras-pages
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+      - name: Build camera database
+        run: |
+          python -m pip install osmium==4.3.2
+          python Build-RoadCameras.py site/ru-cameras.gpx.gz
+      - name: Save replication checkpoint
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add site/ru-cameras.gpx.gz
+          if ! git diff --cached --quiet; then
+            git commit -m 'Update Russian road cameras from Geofabrik'
+            git push
+          fi
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+      - uses: actions/deploy-pages@v4
+        id: deployment
