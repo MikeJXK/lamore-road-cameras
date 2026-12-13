@@ -2,8 +2,14 @@ name: Publish Russian road cameras
 
 on:
   schedule:
-    - cron: '0 23 * * *'
+    - cron: '0 23 * * *'  # 06:00 Novosibirsk
+    - cron: '0 3 * * *'   # 10:00 Novosibirsk, recovery only
   workflow_dispatch:
+    inputs:
+      backup:
+        description: 'Only publish if there has been no successful run since 06:00 Novosibirsk time'
+        type: boolean
+        default: false
 
 concurrency:
   group: road-cameras-pages
@@ -15,7 +21,34 @@ permissions:
   id-token: write
 
 jobs:
+  check-backup:
+    if: github.event.schedule == '0 3 * * *' || inputs.backup
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      publish: ${{ steps.check.outputs.publish }}
+    steps:
+      - name: Check for a successful publication today
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          since=$(date -u -d "$(TZ=Asia/Novosibirsk date +%F) 06:00 +0700" +%FT%TZ)
+          if ! successes=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/publish.yml/runs" \
+            -f branch=main -f status=success -f created=">=$since" --jq '.total_count'); then
+            echo "::warning::Could not check previous publications. Running recovery."
+            successes=0
+          fi
+          echo "Successful runs since $since: $successes"
+          if [[ "$successes" == 0 ]]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
   publish:
+    needs: check-backup
+    if: "!cancelled() && (needs.check-backup.result == 'skipped' || needs.check-backup.outputs.publish == 'true')"
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment:
@@ -23,6 +56,8 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: main
       - uses: actions/setup-python@v6
         with:
           python-version: '3.14'

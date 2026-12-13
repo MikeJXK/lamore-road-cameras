@@ -5,9 +5,12 @@ import gzip
 import re
 import shutil
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 from datetime import datetime
+from http.client import HTTPException, IncompleteRead
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 import osmium
@@ -18,14 +21,35 @@ UPDATES = "https://download.geofabrik.de/russia/updates"
 GPX = "http://www.topografix.com/GPX/1/1"
 LAMORE = "urn:lamore:road-cameras:1"
 ATTRIBUTION = "© OpenStreetMap contributors · Geofabrik · ODbL 1.0"
+RETRY_DELAYS = (10, 30, 60, 120)
 
 ET.register_namespace("", GPX)
 ET.register_namespace("lamore", LAMORE)
 
 
-def open_url(url):
+def download(url, destination=None):
     request = Request(url, headers={"User-Agent": "Lamore road cameras (MikeJXK/lamore-road-cameras)"})
-    return urlopen(request, timeout=90)
+    for attempt in range(len(RETRY_DELAYS) + 1):
+        try:
+            with urlopen(request, timeout=90) as response:
+                if destination is None:
+                    return response.read()
+                with destination.open("wb") as target:
+                    shutil.copyfileobj(response, target, 1024 * 1024)
+                    expected = response.headers.get("Content-Length")
+                    if expected and target.tell() != int(expected):
+                        raise IncompleteRead(b"", int(expected) - target.tell())
+                return
+        except (URLError, ConnectionError, TimeoutError, HTTPException) as error:
+            if isinstance(error, HTTPError):
+                error.close()
+                if error.code not in (408, 429) and not 500 <= error.code < 600:
+                    raise
+            if attempt == len(RETRY_DELAYS):
+                raise
+            delay = RETRY_DELAYS[attempt]
+            print(f"{url}: {error}. Retrying in {delay}s (retry {attempt + 1}/{len(RETRY_DELAYS)})", flush=True)
+            time.sleep(delay)
 
 
 def replication_state(text):
@@ -84,17 +108,14 @@ def read_database(path):
 
 
 def advance(sequence, timestamp, cameras):
-    with open_url(f"{UPDATES}/state.txt") as response:
-        latest, _ = replication_state(response.read().decode("ascii"))
+    latest, _ = replication_state(download(f"{UPDATES}/state.txt").decode("ascii"))
     for number in range(sequence + 1, latest + 1):
         digits = f"{number:09d}"
         address = f"{UPDATES}/{digits[:3]}/{digits[3:6]}/{digits[6:]}"
-        with open_url(f"{address}.state.txt") as response:
-            confirmed, updated = replication_state(response.read().decode("ascii"))
+        confirmed, updated = replication_state(download(f"{address}.state.txt").decode("ascii"))
         if confirmed != number or updated <= timestamp:
             raise ValueError(f"Invalid replication state for sequence {number}")
-        with open_url(f"{address}.osc.gz") as response:
-            diff = osmium.io.FileBuffer(response.read(), "osc.gz")
+        diff = osmium.io.FileBuffer(download(f"{address}.osc.gz"), "osc.gz")
         apply_nodes(osmium.FileProcessor(diff, osmium.osm.NODE), cameras)
         sequence, timestamp = number, updated
     return sequence, timestamp
@@ -138,8 +159,7 @@ def main():
     else:
         with tempfile.TemporaryDirectory() as directory:
             snapshot = Path(directory) / "russia.osm.pbf"
-            with open_url(EXTRACT) as source, snapshot.open("wb") as target:
-                shutil.copyfileobj(source, target, 1024 * 1024)
+            download(EXTRACT, snapshot)
             sequence, timestamp, cameras = bootstrap(snapshot)
 
     updated_sequence, updated_timestamp = advance(sequence, timestamp, cameras)
