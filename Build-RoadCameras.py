@@ -1,172 +1,212 @@
-"""Build the Russian camera GPX from Geofabrik and advance it with regional diffs."""
-
+"""Build the Lamore LCM4 country snapshots from the SpeedCamOnline map."""
 import argparse
+from datetime import datetime, timezone
 import gzip
-import re
-import shutil
-import tempfile
-import time
-import xml.etree.ElementTree as ET
-from datetime import datetime
-from http.client import HTTPException, IncompleteRead
+import hashlib
+import http.client
+import json
+import math
 from pathlib import Path
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+import re
+import struct
+import time
+import zlib
 
-import osmium
+from shapely import Polygon, Point, prepare
+
+BASE = Path(__file__).resolve().parent
+SITE = BASE / "site"
+SPEED = re.compile(r"Ограничение скорости:\s*(\d+)")
+RECORD = struct.Struct(">qiiBh")
+COUNTRIES = {"RU": "Россия", "AZ": "Азербайджан", "AM": "Армения", "BY": "Беларусь",
+             "KZ": "Казахстан", "KG": "Кыргызстан", "MD": "Молдова", "TJ": "Таджикистан",
+             "TM": "Туркменистан", "UZ": "Узбекистан"}
 
 
-EXTRACT = "https://download.geofabrik.de/russia/russia-latest.osm.pbf"
-UPDATES = "https://download.geofabrik.de/russia/updates"
-GPX = "http://www.topografix.com/GPX/1/1"
-LAMORE = "urn:lamore:road-cameras:1"
-ATTRIBUTION = "© OpenStreetMap contributors · Geofabrik · ODbL 1.0"
-RETRY_DELAYS = (10, 30, 60, 120)
+def areas(code):
+    with (BASE / "borders" / f"{code}.bin").open("rb") as source:
+        def integer():
+            return struct.unpack(">i", source.read(4))[0]
+        for _ in range(integer()):
+            rings = [Polygon([(integer()/1e6, integer()/1e6) for _ in range(integer())])
+                     for _ in range(integer())]
+            region = rings[0]
+            for ring in rings[1:]:
+                region = region.symmetric_difference(ring)
+            prepare(region)
+            yield region
 
-ET.register_namespace("", GPX)
-ET.register_namespace("lamore", LAMORE)
 
+class Map:
+    def __init__(self, fixtures=None):
+        self.fixtures = fixtures
+        self.connection = None
 
-def download(url, destination=None):
-    request = Request(url, headers={"User-Agent": "Lamore road cameras (MikeJXK/lamore-road-cameras)"})
-    for attempt in range(len(RETRY_DELAYS) + 1):
-        try:
-            with urlopen(request, timeout=90) as response:
-                if destination is None:
-                    return response.read()
-                with destination.open("wb") as target:
-                    shutil.copyfileobj(response, target, 1024 * 1024)
-                    expected = response.headers.get("Content-Length")
-                    if expected and target.tell() != int(expected):
-                        raise IncompleteRead(b"", int(expected) - target.tell())
-                return
-        except (URLError, ConnectionError, TimeoutError, HTTPException) as error:
-            if isinstance(error, HTTPError):
-                error.close()
-                if error.code not in (408, 429) and not 500 <= error.code < 600:
-                    raise
-            if attempt == len(RETRY_DELAYS):
+    def request(self, region, layer):
+        w, s, e, n = region.bounds
+        zoom = 8 if layer == "cam" else 15
+        query = (f"/datajson.php?type={layer}&left={max(-180,w-.00001):.5f}&top={n+.00001:.5f}"
+                 f"&right={min(180,e+.00001):.5f}&bottom={s-.00001:.5f}&zoom={zoom}")
+        page = f"https://speedcamonline.ru/geo/{(n+s)/2:.5f}/{(w+e)/2:.5f}/{zoom}/"
+        if self.connection is None:
+            self.connection = http.client.HTTPSConnection("speedcamonline.ru", timeout=75)
+        self.connection.request("GET", query, headers={
+            "Referer": page, "X-Requested-With": "XMLHttpRequest",
+            "Accept-Encoding": "gzip", "User-Agent": "Lamore/1.0 (github.com/MikeJXK/lamore-road-cameras)"})
+        response = self.connection.getresponse()
+        if response.status != 200:
+            self.connection.close()
+            if response.status in (403, 429):
+                raise PermissionError(f"HTTP {response.status}")
+            raise ValueError(f"HTTP {response.status}")
+        raw = response.read()
+        if response.getheader("Content-Encoding") == "gzip":
+            raw = gzip.decompress(raw)
+        return json.loads(raw)
+
+    def fetch(self, code, number, region, layer, required=False):
+        if self.fixtures:
+            key = code if layer == "cam" else code + "-G"
+            with gzip.open(self.fixtures / f"{key}-{number}.gz") as src:
+                return json.load(src).get("features", [])
+        for attempt in range(3):
+            time.sleep((1.3, 5, 15)[attempt])
+            try:
+                doc = self.request(region, layer)
+                if doc["type"] != "FeatureCollection":
+                    raise ValueError("Unexpected map response")
+                rows = doc.get("features", [])
+                if required and not rows:
+                    raise ValueError("Missing populated area")
+                return rows
+            except PermissionError:
                 raise
-            delay = RETRY_DELAYS[attempt]
-            print(f"{url}: {error}. Retrying in {delay}s (retry {attempt + 1}/{len(RETRY_DELAYS)})", flush=True)
-            time.sleep(delay)
+            except (OSError, ValueError, http.client.HTTPException):
+                if self.connection:
+                    self.connection.close()
+                if attempt == 2:
+                    raise
 
 
-def replication_state(text):
-    properties = dict(line.split("=", 1) for line in text.splitlines() if not line.startswith("#") and "=" in line)
-    return int(properties["sequenceNumber"]), datetime.fromisoformat(properties["timestamp"].replace("\\", ""))
-
-
-def camera_attributes(node):
-    tags = node.tags
-    speed = re.fullmatch(r"(\d{1,3})(?:\s*(mph|km/h))?", tags.get("maxspeed", "").strip(), re.ASCII)
-    limit = speed[1] if speed and int(speed[1]) > 0 else ""
-    enforcement = tags.get("enforcement", "")
-    camera_type = {"": "fixed", "maxspeed": "fixed", "traffic_signals": "red_light"}.get(enforcement, enforcement)
-    return {
-        "id": str(node.id),
-        "type": camera_type,
-        "maxspeed": limit,
-        "unit": ("mph" if speed[2] == "mph" else "kmh") if limit else "",
-        "country_code": "RU",
-    }
-
-
-def apply_nodes(nodes, cameras):
-    for node in nodes:
-        if node.deleted or node.tags.get("highway") != "speed_camera":
-            cameras.pop(node.id, None)
-        else:
-            cameras[node.id] = (f"{node.location.lat:.7f}", f"{node.location.lon:.7f}", camera_attributes(node))
-
-
-def bootstrap(path):
-    nodes = osmium.FileProcessor(osmium.io.File(str(path), "pbf"), osmium.osm.NODE)
-    header = nodes.header
-    if header.get("osmosis_replication_base_url").rstrip("/") != UPDATES:
-        raise ValueError("The PBF is not the Geofabrik Russian Federation extract")
-    sequence = int(header.get("osmosis_replication_sequence_number"))
-    timestamp = datetime.fromisoformat(header.get("osmosis_replication_timestamp"))
-    cameras = {}
-    apply_nodes(nodes.with_filter(osmium.filter.TagFilter(("highway", "speed_camera"))), cameras)
-    return sequence, timestamp, cameras
-
-
-def read_database(path):
-    with gzip.open(path, "rb") as source:
-        root = ET.parse(source).getroot()
-    state = root.find(f"./{{{GPX}}}metadata/{{{GPX}}}extensions/{{{LAMORE}}}snapshot")
-    if state is None:
-        raise ValueError("Missing Geofabrik replication state in the previous database")
-    cameras = {}
-    for point in root.findall(f"{{{GPX}}}wpt"):
-        camera = point.find(f"./{{{GPX}}}extensions/{{{LAMORE}}}camera")
-        cameras[int(camera.attrib["id"])] = (point.attrib["lat"], point.attrib["lon"], camera.attrib)
-    if not cameras or len(cameras) != int(state.attrib["count"]):
-        raise ValueError("The previous camera database is incomplete")
-    return int(state.attrib["sequence"]), datetime.fromisoformat(state.attrib["timestamp"]), cameras
-
-
-def advance(sequence, timestamp, cameras):
-    latest, _ = replication_state(download(f"{UPDATES}/state.txt").decode("ascii"))
-    for number in range(sequence + 1, latest + 1):
-        digits = f"{number:09d}"
-        address = f"{UPDATES}/{digits[:3]}/{digits[3:6]}/{digits[6:]}"
-        confirmed, updated = replication_state(download(f"{address}.state.txt").decode("ascii"))
-        if confirmed != number or updated <= timestamp:
-            raise ValueError(f"Invalid replication state for sequence {number}")
-        diff = osmium.io.FileBuffer(download(f"{address}.osc.gz"), "osc.gz")
-        apply_nodes(osmium.FileProcessor(diff, osmium.osm.NODE), cameras)
-        sequence, timestamp = number, updated
-    return sequence, timestamp
-
-
-def write_database(path, sequence, timestamp, cameras):
-    if not cameras:
-        raise ValueError("Refusing to publish an empty camera database")
-    root = ET.Element(f"{{{GPX}}}gpx", version="1.1", creator="Lamore / Geofabrik")
-    metadata = ET.SubElement(root, f"{{{GPX}}}metadata")
-    ET.SubElement(metadata, f"{{{GPX}}}desc").text = ATTRIBUTION
-    copyright = ET.SubElement(metadata, f"{{{GPX}}}copyright", author="OpenStreetMap contributors")
-    ET.SubElement(copyright, f"{{{GPX}}}license").text = "https://opendatacommons.org/licenses/odbl/1-0/"
-    extensions = ET.SubElement(metadata, f"{{{GPX}}}extensions")
-    ET.SubElement(extensions, f"{{{LAMORE}}}snapshot", sequence=str(sequence), timestamp=timestamp.isoformat(), count=str(len(cameras)))
-    for node_id in sorted(cameras):
-        latitude, longitude, attributes = cameras[node_id]
-        waypoint = ET.SubElement(root, f"{{{GPX}}}wpt", lat=latitude, lon=longitude)
-        extensions = ET.SubElement(waypoint, f"{{{GPX}}}extensions")
-        ET.SubElement(extensions, f"{{{LAMORE}}}camera", attributes)
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=path.parent) as directory:
-        pending = Path(directory) / path.name
-        xml = ET.tostring(root, encoding="utf-8", xml_declaration=True)
-        pending.write_bytes(gzip.compress(xml, compresslevel=9, mtime=0))
-        pending.replace(path)
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("output", type=Path, help="Path to the published .gpx.gz file")
-    parser.add_argument("--pbf", type=Path, help="Use an existing Geofabrik Russia PBF when creating the first database")
-    args = parser.parse_args()
-
-    exists = args.output.is_file()
-    if exists:
-        sequence, timestamp, cameras = read_database(args.output)
-    elif args.pbf:
-        sequence, timestamp, cameras = bootstrap(args.pbf)
+def heading(geometry):
+    shape = geometry["type"]
+    coords = geometry["coordinates"]
+    if shape == "Circle":
+        return -1
+    if shape == "LineString" and len(coords) == 2:
+        (lat, lon), (a, b) = coords
+        both = False
+    elif shape == "Polygon" and len(coords[0]) in (4, 7):
+        (lat, lon), left, right = coords[0][:3]
+        a, b = [(x+y)/2 for x, y in zip(left, right)]
+        both = len(coords[0]) == 7
     else:
-        with tempfile.TemporaryDirectory() as directory:
-            snapshot = Path(directory) / "russia.osm.pbf"
-            download(EXTRACT, snapshot)
-            sequence, timestamp, cameras = bootstrap(snapshot)
+        raise ValueError("Unexpected control geometry")
+    if lat == a and lon == b:
+        raise ValueError("Empty axis")
+    angle = math.degrees(math.atan2((lon-b)*math.cos(math.radians(lat)), lat-a))
+    return math.floor(angle+.5) % 360 + (360 if both else 0)
 
-    updated_sequence, updated_timestamp = advance(sequence, timestamp, cameras)
-    if not exists or updated_sequence != sequence:
-        write_database(args.output, updated_sequence, updated_timestamp, cameras)
-    print(f"Geofabrik sequence {updated_sequence}, OSM {updated_timestamp.isoformat()}, {len(cameras)} cameras")
+
+def camera_id(text):
+    key = 0xcbf29ce484222325
+    for ch in text:
+        key = ((key ^ ord(ch)) * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+    return key & 0x7FFFFFFFFFFFFFFF
+
+
+def collect(source, code, old_counts):
+    cameras = {}
+    counts = []
+    for n, region in enumerate(areas(code)):
+        old = old_counts[n] if n < len(old_counts) else 0
+        points = {}
+        for row in source.fetch(code, n, region, "cam", required=old >= 5):
+            props = row["properties"]
+            if props["iconCaption"] != "Контроль ПДД":
+                continue
+            lat, lon = row["geometry"]["coordinates"]
+            if not region.covers(Point(lon, lat)):
+                continue
+            limit = int(SPEED.search(props["balloonContentBody"])[1])
+            points[row["id"]] = (math.floor(lat*1e7+.5), math.floor(lon*1e7+.5),
+                                 limit if 0 < limit <= 250 else 0)
+        if old >= 5 and not points:
+            raise ValueError(f"Area {n} unexpectedly empty")
+        counts.append(len(points))
+        if not points:
+            continue
+        directions = {row["id"].removesuffix("-conus"): heading(row["geometry"])
+                      for row in source.fetch(code, n, region, "grafics", required=True)
+                      if row["id"].endswith("-conus")}
+        for key, point in points.items():
+            cameras[camera_id(key)] = (*point, directions[key])
+    if not cameras or len(cameras) > 400000 or len(cameras) < sum(old_counts)*.85:
+        raise ValueError(f"Unexpected count: {len(cameras)}")
+    return cameras, counts
+
+
+def publish(code, cameras, counts):
+    path = SITE / f"{code}.lcm.gz"
+    records = b"".join(RECORD.pack(k, *v) for k, v in sorted(cameras.items()))
+    if path.exists() and gzip.decompress(path.read_bytes())[18:-4] == records:
+        print(code, len(cameras), "unchanged", flush=True)
+        return
+    stamp = int(time.time())
+    raw = struct.pack(">4s2sqi", b"LCM4", code.encode(), stamp, len(cameras)) + records
+    data = gzip.compress(raw + struct.pack(">I", zlib.crc32(raw)), mtime=0)
+    meta = dict(country=code, count=len(cameras), timestamp=stamp, bytes=len(data),
+                sha256=hashlib.sha256(data).hexdigest(), tiles=counts)
+    path.write_bytes(data)
+    (SITE / f"{code}.json").write_text(json.dumps(meta, separators=(",", ":"))+"\n")
+    print(code, len(cameras), len(data), flush=True)
+
+
+def index():
+    links = []
+    for code, name in COUNTRIES.items():
+        path = SITE / f"{code}.json"
+        if path.exists():
+            meta = json.loads(path.read_text())
+            date = datetime.fromtimestamp(meta["timestamp"], timezone.utc).strftime("%d.%m.%Y")
+            links.append(f'<li><a href="{code}.lcm.gz">{name}</a> · {meta["count"]} точек · {date}</li>')
+    (SITE / "index.html").write_text('''<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Дорожные камеры Lamore</title>
+<style>body{max-width:48rem;margin:auto;padding:2rem;font:18px/1.7 system-ui;color:#172e37}a{color:#006452}</style>
+<h1>Дорожные камеры Lamore</h1>
+<p>Базы для некоммерческого использования в Lamore. Формат LCM4, сжатие gzip.
+Дата указывает на последнюю сборку с изменениями.</p>
+<p>Источник камер — <a href="https://speedcamonline.ru/">SpeedCamOnline.ru</a>
+и <a href="https://speedcam.online/">Speedcam.online</a>.
+Границы — <a href="https://www.naturalearthdata.com/">Natural Earth</a>.</p>
+<ul>''' + "\n".join(links) + '''</ul>
+<p>Архив для старых версий — <a href="ru-cameras.gpx.gz">GPX России</a>,
+© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a> ·
+<a href="https://download.geofabrik.de/russia/">Geofabrik</a> ·
+<a href="https://opendatacommons.org/licenses/odbl/1-0/">ODbL 1.0</a>.</p></html>
+''', encoding="utf-8")
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--fixtures", type=Path)
+    parser.add_argument("countries", nargs="*")
+    args = parser.parse_args()
+    source = Map(args.fixtures)
+    errors = []
+    for code in args.countries or COUNTRIES:
+        if code not in COUNTRIES:
+            parser.error(code)
+        try:
+            path = SITE / f"{code}.json"
+            old = json.loads(path.read_text())["tiles"] if path.exists() else []
+            publish(code, *collect(source, code, old))
+        except Exception as exc:
+            print(f"::warning::{code}: {exc}", flush=True)
+            errors.append(code)
+            if isinstance(exc, PermissionError) or len(errors) >= 3:
+                break
+    index()
+    if errors:
+        raise SystemExit("Failed: " + ", ".join(errors))
