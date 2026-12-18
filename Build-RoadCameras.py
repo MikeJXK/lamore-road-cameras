@@ -49,7 +49,10 @@ class Map:
                  f"&right={min(180,e+.00001):.5f}&bottom={s-.00001:.5f}&zoom={zoom}")
         page = f"https://speedcamonline.ru/geo/{(n+s)/2:.5f}/{(w+e)/2:.5f}/{zoom}/"
         if self.connection is None:
-            self.connection = http.client.HTTPSConnection("speedcamonline.ru", timeout=75)
+            self.connection = http.client.HTTPSConnection("speedcamonline.ru", timeout=12)
+        if self.connection.sock is None:
+            self.connection.connect()
+        self.connection.sock.settimeout(75)
         self.connection.request("GET", query, headers={
             "Referer": page, "X-Requested-With": "XMLHttpRequest",
             "Accept-Encoding": "gzip", "User-Agent": "Lamore/1.0 (github.com/MikeJXK/lamore-road-cameras)"})
@@ -169,7 +172,8 @@ def index():
         if path.exists():
             meta = json.loads(path.read_text())
             date = datetime.fromtimestamp(meta["timestamp"], timezone.utc).strftime("%d.%m.%Y")
-            links.append(f'<li><a href="{code}.lcm.gz">{name}</a> · {meta["count"]} точек · {date}</li>')
+            count = format(meta["count"], ",").replace(",", " ")
+            links.append(f'<li><a href="{code}.lcm.gz">{name}</a> · {count} · {date}</li>')
     (SITE / "index.html").write_text('''<!doctype html>
 <html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Дорожные камеры Lamore</title>
@@ -180,6 +184,7 @@ def index():
 <p>Источник камер — <a href="https://speedcamonline.ru/">SpeedCamOnline.ru</a>
 и <a href="https://speedcam.online/">Speedcam.online</a>.
 Границы — <a href="https://www.naturalearthdata.com/">Natural Earth</a>.</p>
+<p>Страна · число точек · дата обновления</p>
 <ul>''' + "\n".join(links) + '''</ul>
 <p>Архив для старых версий — <a href="ru-cameras.gpx.gz">GPX России</a>,
 © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a> ·

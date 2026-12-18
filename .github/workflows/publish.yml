@@ -9,7 +9,8 @@ on:
 
 concurrency:
   group: road-cameras-pages
-  cancel-in-progress: false
+  # A new publication supersedes a build based on an older snapshot of main.
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 permissions:
   contents: write
