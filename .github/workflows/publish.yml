@@ -28,7 +28,6 @@ jobs:
         with:
           ref: main
       - uses: actions/setup-python@v6
-        if: github.event_name != 'push'
         with:
           python-version: '3.13'
       - name: Collect and verify country snapshots
@@ -56,4 +55,10 @@ jobs:
       - name: Flag incomplete collection
         if: steps.collect.outcome == 'failure'
         run: exit 1
+      - name: Check live map access on the hosted runner
+        if: github.event_name == 'push'
+        timeout-minutes: 5
+        run: |
+          python -m pip install shapely==2.1.2
+          python -u Build-RoadCameras.py AM
 
