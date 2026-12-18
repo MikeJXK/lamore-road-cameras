@@ -1,8 +1,9 @@
-"""Build the Lamore LCM4 country snapshots from the SpeedCamOnline map."""
+"""Build the Lamore LCM4/LCM5 country snapshots from the SpeedCamOnline map."""
 import argparse
 from datetime import datetime, timezone
 import gzip
 import hashlib
+import html
 import http.client
 import json
 import math
@@ -18,6 +19,22 @@ BASE = Path(__file__).resolve().parent
 SITE = BASE / "site"
 SPEED = re.compile(r"Ограничение скорости:\s*(\d+)")
 RECORD = struct.Struct(">qiiBh")
+DETAILED = struct.Struct(">qiiBhH")
+ICON = re.compile(r"(?:^|/)RADARS(\d+)\.png(?:\?.*)?$")
+REAR = re.compile(r"\bв\s+спину\b", re.I)
+
+
+def details(row):
+    """Lower 15 bits encode source type + 1 (zero means unknown)."""
+    icon = ICON.search(row.get("options", {}).get("iconImageHref", ""))
+    kind = int(icon[1]) + 1 if icon else 0
+    body = row["properties"]["balloonContentBody"]
+    description = html.unescape(re.sub(r"<[^>]*>", " ", body)).split("Старый номер:")[0]
+    rear = any(not re.search(r"\bне\s+$", description[:m.start()], re.I)
+               and not description[m.end():].lstrip().startswith("?")
+               for m in REAR.finditer(description))
+    return (kind if kind < 32768 else 0) | (0x8000 if rear else 0)
+
 COUNTRIES = {"RU": "Россия", "AZ": "Азербайджан", "AM": "Армения", "BY": "Беларусь",
              "KZ": "Казахстан", "KG": "Кыргызстан", "MD": "Молдова", "TJ": "Таджикистан",
              "TM": "Туркменистан", "UZ": "Узбекистан"}
@@ -133,7 +150,7 @@ def collect(source, code, old_counts):
                 continue
             limit = int(SPEED.search(props["balloonContentBody"])[1])
             points[row["id"]] = (math.floor(lat*1e7+.5), math.floor(lon*1e7+.5),
-                                 limit if 0 < limit <= 250 else 0)
+                                 limit if 0 < limit <= 250 else 0, details(row))
         if old >= 5 and not points:
             raise ValueError(f"Area {n} unexpectedly empty")
         counts.append(len(points))
@@ -143,7 +160,7 @@ def collect(source, code, old_counts):
                       for row in source.fetch(code, n, region, "grafics", required=True)
                       if row["id"].endswith("-conus")}
         for key, point in points.items():
-            cameras[camera_id(key)] = (*point, directions[key])
+            cameras[camera_id(key)] = (*point[:3], directions[key], point[3])
     if not cameras or len(cameras) > 400000 or len(cameras) < sum(old_counts)*.85:
         raise ValueError(f"Unexpected count: {len(cameras)}")
     return cameras, counts
@@ -151,18 +168,26 @@ def collect(source, code, old_counts):
 
 def publish(code, cameras, counts):
     path = SITE / f"{code}.lcm.gz"
-    records = b"".join(RECORD.pack(k, *v) for k, v in sorted(cameras.items()))
-    if path.exists() and gzip.decompress(path.read_bytes())[18:-4] == records:
-        print(code, len(cameras), "unchanged", flush=True)
-        return
+    manifest = SITE / f"{code}.json"
+    previous = json.loads(manifest.read_text()) if manifest.exists() else {}
+    ordered = sorted(cameras.items())
     stamp = int(time.time())
-    raw = struct.pack(">4s2sqi", b"LCM4", code.encode(), stamp, len(cameras)) + records
-    data = gzip.compress(raw + struct.pack(">I", zlib.crc32(raw)), mtime=0)
-    meta = dict(country=code, count=len(cameras), timestamp=stamp, bytes=len(data),
-                sha256=hashlib.sha256(data).hexdigest(), tiles=counts)
-    path.write_bytes(data)
-    (SITE / f"{code}.json").write_text(json.dumps(meta, separators=(",", ":"))+"\n")
-    print(code, len(cameras), len(data), flush=True)
+
+    def archive(target, magic, records, old):
+        if target.exists() and old and gzip.decompress(target.read_bytes())[18:-4] == records:
+            return {k: old[k] for k in ("timestamp", "bytes", "sha256")}
+        raw = struct.pack(">4s2sqi", magic, code.encode(), stamp, len(cameras)) + records
+        data = gzip.compress(raw + struct.pack(">I", zlib.crc32(raw)), mtime=0)
+        target.write_bytes(data)
+        return dict(timestamp=stamp, bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+
+    legacy = archive(path, b"LCM4", b"".join(RECORD.pack(k, *v[:4]) for k,v in ordered), previous)
+    v5 = archive(SITE / f"{code}.v5.lcm.gz", b"LCM5",
+                 b"".join(DETAILED.pack(k, *v) for k,v in ordered), previous.get("v5"))
+    meta = dict(country=code, count=len(cameras), **legacy, tiles=counts, v5=v5)
+    manifest.write_text(json.dumps(meta, separators=(",", ":"))+"\n")
+    print(code, len(cameras), "dummy", sum((v[-1]&32767)==301 for _,v in ordered),
+          "rear", sum(v[-1]>>15 for _,v in ordered), flush=True)
 
 
 def index():
@@ -171,15 +196,16 @@ def index():
         path = SITE / f"{code}.json"
         if path.exists():
             meta = json.loads(path.read_text())
-            date = datetime.fromtimestamp(meta["timestamp"], timezone.utc).strftime("%d.%m.%Y")
+            date = datetime.fromtimestamp(meta.get("v5", meta)["timestamp"], timezone.utc).strftime("%d.%m.%Y")
             count = format(meta["count"], ",").replace(",", " ")
-            links.append(f'<li><a href="{code}.lcm.gz">{name}</a> · {count} · {date}</li>')
+            suffix = "v5.lcm.gz" if "v5" in meta else "lcm.gz"
+            links.append(f'<li><a href="{code}.{suffix}">{name}</a> · {count} · {date}</li>')
     (SITE / "index.html").write_text('''<!doctype html>
 <html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Дорожные камеры Lamore</title>
 <style>body{max-width:48rem;margin:auto;padding:2rem;font:18px/1.7 system-ui;color:#172e37}a{color:#006452}</style>
 <h1>Дорожные камеры Lamore</h1>
-<p>Базы для некоммерческого использования в Lamore. Формат LCM4, сжатие gzip.
+<p>Базы для некоммерческого использования в Lamore. Формат LCM5, сжатие gzip.
 Дата указывает на последнюю сборку с изменениями.</p>
 <p>Источник камер — <a href="https://speedcamonline.ru/">SpeedCamOnline.ru</a>
 и <a href="https://speedcam.online/">Speedcam.online</a>.
